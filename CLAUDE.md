@@ -27,7 +27,7 @@ SDK: `/opt/homebrew/share/android-commandlinetools` (brew cask), AGP 8.7.3, Grad
 старої версії лише з тим самим ключем; новий ключ = видаляти застосунок і втратити «нещодавні».
 
 ## Тест
-Емулятор `pdfw35` (Android 15, arm64). Тестові PDF генерує скрипт у scratchpad (pypdf) — за потреби
+Емулятор `pdfw35` (Android 15, arm64) видалено 2026-12-27 заради місця; створити знову: `avdmanager create avd -n pdfw35 -k "system-images;android-35;google_apis;arm64-v8a" -d pixel_7`. Тестові PDF генерує скрипт у scratchpad (pypdf) — за потреби
 написати наново: багатосторінковий з латинським текстом, альбомна й висока сторінки, запаролений (1234).
 
 ## Оновлення через GitHub (з 1.1, 2026-11-20)
