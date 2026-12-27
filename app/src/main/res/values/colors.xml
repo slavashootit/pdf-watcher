@@ -10,6 +10,7 @@
     <color name="page_shadow">#33000000</color>
     <color name="accent">#D9432A</color>
     <color name="accent_text">#C23A22</color>
+    <color name="selection">#4DD9432A</color>
     <color name="on_accent">#FFFFFF</color>
     <color name="pill">#E616161A</color>
     <color name="on_pill">#FFFFFF</color>

@@ -16,6 +16,7 @@ data class Recent(
     val page: Int = 0,
     val frac: Float = 0f,
     val zoom: Float = 1f,
+    val x: Float = 0f,
 )
 
 /** Recently opened files plus the reading position of each one. */
@@ -79,7 +80,7 @@ object Recents {
     private fun Recent.toJson() = JSONObject().apply {
         put("key", key); put("name", name); put("uri", uri ?: JSONObject.NULL); put("size", size)
         put("opened", opened); put("pages", pages); put("page", page)
-        put("frac", frac.toDouble()); put("zoom", zoom.toDouble())
+        put("frac", frac.toDouble()); put("zoom", zoom.toDouble()); put("x", x.toDouble())
     }
 
     private fun JSONObject.toRecent() = Recent(
@@ -92,5 +93,6 @@ object Recents {
         page = optInt("page"),
         frac = optDouble("frac", 0.0).toFloat(),
         zoom = optDouble("zoom", 1.0).toFloat(),
+        x = optDouble("x", 0.0).toFloat(),
     )
 }

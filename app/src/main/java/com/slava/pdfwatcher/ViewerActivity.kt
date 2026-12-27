@@ -3,6 +3,7 @@ package com.slava.pdfwatcher
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -69,6 +70,8 @@ class ViewerActivity : Activity(), PdfView.Listener {
     private lateinit var searchEdit: EditText
     private lateinit var searchCount: TextView
     private lateinit var pill: TextView
+    private lateinit var backPill: TextView
+    private lateinit var pills: LinearLayout
     private lateinit var loading: ProgressBar
     private lateinit var message: LinearLayout
     private lateinit var messageTitle: TextView
@@ -84,12 +87,15 @@ class ViewerActivity : Activity(), PdfView.Listener {
     private var searching = false
     private var scrollAccum = 0f
 
+    /** Places left by tapping links inside the document, the last one on top. */
+    private val jumps = ArrayDeque<PdfView.Pos>()
+
     @Volatile private var searchGen = 0
     private var searchDone = 0
     private val results = ArrayList<Pair<Int, List<RectF>>>()
     private var activeIdx = -1
 
-    private val hidePill = Runnable { if (!chrome) pill.animate().alpha(0f).setDuration(250) }
+    private val hidePill = Runnable { if (!chrome) pills.animate().alpha(0f).setDuration(250) }
     private val hideSnack = Runnable { snack.animate().alpha(0f).translationY(dp(12f)).setDuration(200).withEndAction { snack.visibility = View.GONE } }
     private val searchRunnable = Runnable { runSearch(searchEdit.text.toString().trim()) }
 
@@ -132,7 +138,7 @@ class ViewerActivity : Activity(), PdfView.Listener {
                 setOnClickListener { showInfo() }
             }
             addView(titleView, LinearLayout.LayoutParams(0, WRAP, 1f))
-            if (Build.VERSION.SDK_INT >= 35) addView(iconButton(R.drawable.ic_search, "Пошук") { openSearch() })
+            if (PdfDoc.HAS_TEXT) addView(iconButton(R.drawable.ic_search, "Пошук") { openSearch() })
             nightBtn = iconButton(R.drawable.ic_moon, "Нічний режим") { toggleNight() }
             addView(nightBtn)
             addView(iconButton(R.drawable.ic_image, "Зберегти як зображення") { showExportDialog() })
@@ -183,20 +189,37 @@ class ViewerActivity : Activity(), PdfView.Listener {
         topBar.addView(searchRow)
         root.addView(topBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
 
-        // Page pill
-        pill = TextView(this).apply {
+        // Page pill, and next to it the way back after a link
+        fun pill(desc: String, onClick: () -> Unit) = TextView(this).apply {
             setTextColor(getColor(R.color.on_pill))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             fontFeatureSettings = "tnum"
-            setPadding(dpi(18), dpi(10), dpi(18), dpi(10))
+            gravity = Gravity.CENTER
+            minHeight = dpi(44)
+            setPadding(dpi(18), 0, dpi(18), 0)
             background = ripple(rounded(getColor(R.color.pill), dp(22f)))
             elevation = dp(4f)
-            visibility = View.INVISIBLE
-            contentDescription = "Перейти до сторінки"
-            setOnClickListener { if (alpha > 0.5f) goToPageDialog() }
+            contentDescription = desc
+            setOnClickListener { if (pills.alpha > 0.5f) onClick() }
         }
-        root.addView(pill, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        pills = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.INVISIBLE
+            clipToPadding = false
+            setPadding(dpi(8), dpi(8), dpi(8), dpi(8))  // room for the shadows
+        }
+        backPill = pill("Повернутися туди, де читали") { jumpBack() }.apply {
+            visibility = View.GONE
+            val arrow = getDrawable(R.drawable.ic_back)?.mutate()?.apply { setTint(Color.WHITE); setBounds(0, 0, dpi(18), dpi(18)) }
+            setCompoundDrawables(arrow, null, null, null)
+            compoundDrawablePadding = dpi(6)
+            setPadding(dpi(14), 0, dpi(18), 0)
+        }
+        pill = pill("Перейти до сторінки") { goToPageDialog() }
+        pills.addView(backPill, LinearLayout.LayoutParams(WRAP, WRAP).apply { marginEnd = dpi(8) })
+        pills.addView(pill)
+        root.addView(pills, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
 
         // Snackbar
         snack = LinearLayout(this).apply {
@@ -265,9 +288,9 @@ class ViewerActivity : Activity(), PdfView.Listener {
         root.setOnApplyWindowInsetsListener { _, ins ->
             val b = ins.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             topBar.setPadding(b.left, b.top, b.right, 0)
-            (pill.layoutParams as FrameLayout.LayoutParams).bottomMargin = b.bottom + dpi(18)
+            (pills.layoutParams as FrameLayout.LayoutParams).bottomMargin = b.bottom + dpi(10)
             (snack.layoutParams as FrameLayout.LayoutParams).bottomMargin = b.bottom + dpi(74)
-            pill.requestLayout()
+            pills.requestLayout()
             pdfView.setInsets(b.top.toFloat(), b.bottom.toFloat())
             ins
         }
@@ -300,26 +323,34 @@ class ViewerActivity : Activity(), PdfView.Listener {
                 ui { showError("Не вдалося відкрити файл", "Файл недоступний: можливо, його переміщено або видалено.") }
                 return@thread
             }
+            // Before the renderer: it takes the descriptor over and leaves it unusable for anyone else.
+            val spare = if (PdfDoc.HAS_TEXT) runCatching { pfd.dup() }.getOrNull() else null
             val renderer = try {
                 PdfDoc.openRenderer(pfd, s.password)
             } catch (e: SecurityException) {
                 closeQuietly(pfd)
+                closeQuietly(spare)
                 ui { src = s; askPassword(s.password != null) }
                 return@thread
             } catch (e: Exception) {
                 closeQuietly(pfd)
+                closeQuietly(spare)
                 ui { showError("Файл пошкоджений", "Це не схоже на справжній PDF або файл зіпсовано.") }
                 return@thread
             }
             val d = try {
-                PdfDoc(pfd, renderer)
+                PdfDoc(pfd, spare, renderer, Recents.get(this, s.key)?.page ?: 0)
             } catch (e: Exception) {
+                closeQuietly(spare)
                 try { renderer.close() } catch (_: Exception) {}
                 ui { showError("Файл пошкоджений", "Не вдалося прочитати сторінки документа.") }
                 return@thread
             }
-            ui {
-                if (isDestroyed) d.close() else onLoaded(s, d)
+            main.post {
+                if (!isDestroyed) onLoaded(s, d) else {
+                    d.start()  // its thread is the one that releases the file
+                    d.close()
+                }
             }
         }
     }
@@ -338,13 +369,14 @@ class ViewerActivity : Activity(), PdfView.Listener {
         titleView.text = s.title
         loading.visibility = View.GONE
         val r = Recents.get(this, s.key)
-        pdfView.setDocument(d, r?.let { PdfView.Pos(it.page, it.frac, it.zoom) })
-        pill.visibility = View.VISIBLE
-        pill.alpha = 1f
+        pdfView.setDocument(d, r?.let { PdfView.Pos(it.page, it.frac, it.zoom, it.x) })
+        pills.visibility = View.VISIBLE
+        pills.alpha = 1f
+        if (DefaultApp.isSample(s.uri)) return  // our own "you are done" page has no place among the files
         Recents.put(
             this, Recent(
                 s.key, s.name, s.uri?.toString(), s.size, System.currentTimeMillis(), d.pageCount,
-                r?.page ?: 0, r?.frac ?: 0f, r?.zoom ?: 1f,
+                r?.page ?: 0, r?.frac ?: 0f, r?.zoom ?: 1f, r?.x ?: 0f,
             )
         )
         makeThumb(s, d)
@@ -420,7 +452,7 @@ class ViewerActivity : Activity(), PdfView.Listener {
 
     private fun showError(title: String, details: String) {
         loading.visibility = View.GONE
-        pill.visibility = View.GONE
+        pills.visibility = View.GONE
         messageTitle.text = title
         messageText.text = details
         message.visibility = View.VISIBLE
@@ -431,7 +463,7 @@ class ViewerActivity : Activity(), PdfView.Listener {
         val s = src ?: return
         val p = pdfView.position() ?: return
         if (doc == null) return
-        Recents.update(this, s.key) { it.copy(page = p.page, frac = p.frac, zoom = p.zoom) }
+        Recents.update(this, s.key) { it.copy(page = p.page, frac = p.frac, zoom = p.zoom, x = p.x) }
     }
 
     override fun onDestroy() {
@@ -444,7 +476,13 @@ class ViewerActivity : Activity(), PdfView.Listener {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (searching) closeSearch() else super.onBackPressed()
+        when {
+            pdfView.selector.active -> pdfView.selector.clear()
+            searching -> closeSearch()
+            // Right after a link "back" means the place it was tapped; once reading goes on, it closes the file.
+            jumps.isNotEmpty() && landed == pdfView.page -> jumpBack()
+            else -> super.onBackPressed()
+        }
     }
 
     // ---------- chrome ----------
@@ -457,6 +495,89 @@ class ViewerActivity : Activity(), PdfView.Listener {
     override fun onSingleTap() {
         if (searching) hideKeyboard() else setChrome(!chrome)
     }
+
+    // ---------- links ----------
+
+    private var landed = -1
+
+    override fun onLink(link: PdfLink) {
+        val uri = link.uri?.let(Uri::parse)
+        when {
+            uri == null -> jumpTo(link)
+            else -> openAddress(uri)
+        }
+    }
+
+    /** Opens only what leads out to a site, a mail or a phone; a file may hide anything behind the other schemes. */
+    private fun openAddress(uri: Uri) {
+        val i = when (uri.scheme?.lowercase()) {
+            "http", "https" -> Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+            "mailto" -> Intent(Intent.ACTION_SENDTO, uri)
+            "tel" -> Intent(Intent.ACTION_DIAL, uri)
+            else -> null
+        }
+        if (i == null) snack("Це посилання веде не на сайт, пошту чи телефон, тому не відкриваю") else startSafely(i)
+    }
+
+    private fun jumpTo(link: PdfLink) {
+        val from = pdfView.position() ?: return
+        jumps.addLast(from)
+        if (jumps.size > 20) jumps.removeFirst()
+        pdfView.goTo(link.page, link.y)
+        landed = pdfView.page
+        updateBackPill()
+        flashPill()
+    }
+
+    private fun jumpBack() {
+        val pos = jumps.removeLastOrNull() ?: return
+        pdfView.goTo(pos)
+        landed = pdfView.page
+        updateBackPill()
+        flashPill()
+    }
+
+    private fun updateBackPill() {
+        val to = jumps.lastOrNull()
+        backPill.visibility = if (to == null) View.GONE else View.VISIBLE
+        if (to != null) backPill.text = "Назад на с. ${to.page + 1}"
+    }
+
+    override fun onLinkHold(link: PdfLink) {
+        val address = link.uri
+        val b = AlertDialog.Builder(this).setTitle("Посилання")
+        if (address == null) {
+            b.setMessage("Веде на сторінку ${link.page + 1} цього документа")
+                .setPositiveButton("Перейти") { _, _ -> jumpTo(link) }
+                .setNegativeButton("Скасувати", null)
+        } else {
+            val shown = address.removePrefix("mailto:").removePrefix("tel:")
+            b.setMessage(shown)
+                .setPositiveButton("Копіювати") { _, _ -> onCopyText(shown) }
+                .setNegativeButton("Скасувати", null)
+            if (Uri.parse(address).scheme?.lowercase() in OPENABLE) {
+                b.setNeutralButton("Відкрити") { _, _ -> onLink(link) }
+            }
+        }
+        b.show()
+    }
+
+    // ---------- text ----------
+
+    override fun onCopyText(text: String) {
+        if (text.isEmpty()) return
+        // Since Android 13 the system itself shows what was copied; text selection needs 15 anyway.
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("PDF", text))
+    }
+
+    override fun onShareText(text: String) {
+        if (text.isEmpty()) return
+        startSafely(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null))
+    }
+
+    override fun onNoText(scan: Boolean) = snack(
+        if (scan) "На цій сторінці немає тексту для копіювання: це скан або зображення" else "Тут немає тексту для копіювання"
+    )
 
     override fun onUserScroll(dy: Float) {
         if (dy > 0) scrollAccum += dy else scrollAccum = 0f
@@ -471,7 +592,7 @@ class ViewerActivity : Activity(), PdfView.Listener {
         topBar.animate().translationY(if (show) 0f else -topBar.height.toFloat())
             .setDuration(200).setInterpolator(DecelerateInterpolator())
         main.removeCallbacks(hidePill)
-        pill.animate().alpha(if (show) 1f else 0f).setDuration(200)
+        pills.animate().alpha(if (show) 1f else 0f).setDuration(200)
         window.insetsController?.let {
             if (show) {
                 it.show(WindowInsets.Type.systemBars())
@@ -485,7 +606,7 @@ class ViewerActivity : Activity(), PdfView.Listener {
     private fun flashPill() {
         if (doc == null) return
         main.removeCallbacks(hidePill)
-        if (pill.alpha < 1f) pill.animate().alpha(1f).setDuration(120)
+        if (pills.alpha < 1f) pills.animate().alpha(1f).setDuration(120)
         main.postDelayed(hidePill, 1300)
     }
 
@@ -833,7 +954,7 @@ class ViewerActivity : Activity(), PdfView.Listener {
         searchDone = 0
         pdfView.setHighlights(emptyMap(), null)
         val d = doc
-        if (d == null || q.isEmpty() || Build.VERSION.SDK_INT < 35) {
+        if (d == null || q.isEmpty() || !PdfDoc.HAS_TEXT) {
             searchCount.text = ""
             return
         }
@@ -922,12 +1043,13 @@ class ViewerActivity : Activity(), PdfView.Listener {
         }
     }
 
-    private fun closeQuietly(pfd: ParcelFileDescriptor) {
-        try { pfd.close() } catch (_: Exception) {}
+    private fun closeQuietly(pfd: ParcelFileDescriptor?) {
+        try { pfd?.close() } catch (_: Exception) {}
     }
 
     companion object {
         const val EXTRA_KEY = "com.slava.pdfwatcher.KEY"
+        private val OPENABLE = setOf("http", "https", "mailto", "tel")
         private const val MAX_COPY = 300L * 1024 * 1024
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT

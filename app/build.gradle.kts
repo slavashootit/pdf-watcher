@@ -18,8 +18,8 @@ android {
         applicationId = "com.slava.pdfwatcher"
         minSdk = 30
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.2"
     }
 
     signingConfigs {
@@ -51,4 +51,8 @@ android {
         includeInApk = false
         includeInBundle = false
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

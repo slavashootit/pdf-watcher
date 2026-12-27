@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -30,7 +31,10 @@ class MainActivity : Activity() {
 
     private lateinit var list: LinearLayout
     private lateinit var recentLabel: TextView
-    private lateinit var empty: LinearLayout
+    private lateinit var empty: TextView
+    private lateinit var defaultCard: LinearLayout
+    private lateinit var defaultText: TextView
+    private lateinit var defaultButton: TextView
     private lateinit var updateBanner: LinearLayout
     private lateinit var updateTitle: TextView
     private lateinit var versionRow: TextView
@@ -112,6 +116,11 @@ class MainActivity : Activity() {
         }
         col.addView(open, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dpi(58)))
 
+        buildDefaultCard()
+        col.addView(defaultCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpi(16)
+        })
+
         recentLabel = TextView(this).apply {
             text = "Нещодавні"
             setTextColor(getColor(R.color.text_secondary))
@@ -125,29 +134,14 @@ class MainActivity : Activity() {
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(list)
 
-        empty = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(getColor(R.color.surface), dp(18f))
-            setPadding(dpi(20), dpi(18), dpi(20), dpi(20))
-        }
-        empty.addView(TextView(this).apply {
-            text = "Як зробити PDF Watcher головним"
-            setTextColor(getColor(R.color.text))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        })
-        empty.addView(TextView(this).apply {
-            text = "Відкрий будь-який PDF — у Telegram, пошті чи «Моїх файлах». " +
-                "У вікні «Відкрити за допомогою» обери PDF Watcher і натисни «Завжди». " +
-                "Відтепер усі PDF відкриватимуться тут."
+        empty = TextView(this).apply {
+            text = "Тут з’являтимуться відкриті файли: з Telegram, пошти чи «Моїх файлів»."
             setTextColor(getColor(R.color.text_secondary))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setLineSpacing(0f, 1.25f)
-            setPadding(0, dpi(6), 0, 0)
-        })
-        col.addView(empty, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dpi(8)
-        })
+            setPadding(dpi(4), dpi(28), dpi(4), 0)
+        }
+        col.addView(empty)
 
         col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
         versionRow = TextView(this).apply {
@@ -171,9 +165,71 @@ class MainActivity : Activity() {
         setContentView(scroll)
     }
 
+    /** Shown only until PDF Watcher opens PDFs by default; the cross hides it for good. */
+    private fun buildDefaultCard() {
+        defaultCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(getColor(R.color.surface), dp(18f))
+            setPadding(dpi(20), dpi(6), dpi(6), dpi(10))
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(TextView(this).apply {
+            text = "Відкривати всі PDF тут"
+            setTextColor(getColor(R.color.text))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(iconButton(R.drawable.ic_close, "Більше не показувати", getColor(R.color.text_secondary)) {
+            DefaultApp.close(this)
+            refreshDefaultCard()
+        })
+        defaultCard.addView(top)
+        defaultText = TextView(this).apply {
+            setTextColor(getColor(R.color.text_secondary))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, 0, dpi(14), 0)
+        }
+        defaultCard.addView(defaultText)
+        defaultButton = TextView(this).apply {
+            setTextColor(getColor(R.color.accent_text))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpi(12), 0, dpi(12), 0)
+            background = ripple(null, rounded(Color.WHITE, dp(12f)))
+            setOnClickListener {
+                try {
+                    DefaultApp.choose(this@MainActivity)
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Не вдалося показати вікно вибору", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        defaultCard.addView(defaultButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dpi(48)).apply {
+            marginStart = dpi(-12)
+        })
+    }
+
+    private fun refreshDefaultCard() {
+        val s = DefaultApp.state(this)
+        defaultCard.visibility = if (s.ours || DefaultApp.isClosed(this)) View.GONE else View.VISIBLE
+        if (s.label == null) {
+            defaultText.text = "Зараз телефон щоразу питає, чим відкрити файл. Обери PDF Watcher і натисни «Завжди»."
+            defaultButton.text = "Зробити головним"
+        } else {
+            defaultText.text = "Зараз PDF відкриває «${s.label}». У його налаштуваннях натисни «Очистити…» і повернись сюди."
+            defaultButton.text = "Відкрити налаштування"
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         refresh()
+        refreshDefaultCard()
         checkUpdates(manual = false)
     }
 
@@ -201,8 +257,7 @@ class MainActivity : Activity() {
         val items = Recents.openable(this)
         list.removeAllViews()
         recentLabel.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
-        empty.visibility = if (items.size < 3) View.VISIBLE else View.GONE
-        (empty.layoutParams as? LinearLayout.LayoutParams)?.topMargin = if (items.isEmpty()) dpi(28) else dpi(16)
+        empty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         for (r in items) list.addView(row(r))
     }
 

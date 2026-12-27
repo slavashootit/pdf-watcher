@@ -2,6 +2,7 @@ package com.slava.pdfwatcher
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
@@ -10,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -21,7 +23,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Continuous vertical PDF view with pinch / double-tap zoom, fling and a draggable fast scroller. */
+/** Continuous vertical PDF view: pinch and double-tap zoom, fling, a fast scroller, links and text selection. */
 @SuppressLint("ViewConstructor")
 class PdfView(context: Context) : View(context) {
 
@@ -29,14 +31,22 @@ class PdfView(context: Context) : View(context) {
         fun onPageChanged(page: Int, count: Int) {}
         fun onSingleTap() {}
         fun onUserScroll(dy: Float) {}
+        fun onLink(link: PdfLink) {}
+        fun onLinkHold(link: PdfLink) {}
+        fun onCopyText(text: String) {}
+        fun onShareText(text: String) {}
+        /** A long press found nothing to select; [scan] - the page has no text at all. */
+        fun onNoText(scan: Boolean) {}
     }
 
-    data class Pos(val page: Int, val frac: Float, val zoom: Float)
+    /** [frac] of the page is above the top of the view, [x] of the width is to the left of it. */
+    data class Pos(val page: Int, val frac: Float, val zoom: Float, val x: Float = 0f)
 
     var listener: Listener? = null
 
     private val d = resources.displayMetrics.density
     private var doc: PdfDoc? = null
+    private var drawn = false
 
     // Layout at zoom 1, in px. All pages share the same width.
     private var pTop = FloatArray(0)
@@ -62,6 +72,13 @@ class PdfView(context: Context) : View(context) {
     private var highlights: Map<Int, List<List<RectF>>> = emptyMap()
     private var activeMatch: Pair<Int, List<RectF>>? = null
 
+    val selector = Selector(this)
+    var fingerDown = false
+        private set
+    private var pressed: Pair<Int, PdfLink>? = null  // link under a tap that is not confirmed yet
+    private var tapClears = false
+    private var brakes = false  // the touch only stopped a fling, whatever is under it
+
     var night = false
         set(v) {
             field = v
@@ -80,6 +97,7 @@ class PdfView(context: Context) : View(context) {
     }
     private val hlPaint = Paint().apply { color = 0x66FFD54F }
     private val hlActivePaint = Paint().apply { color = 0x99FF8A3D.toInt() }
+    private val linkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.selection) }
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.accent) }
     private val bubbleText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -110,6 +128,7 @@ class PdfView(context: Context) : View(context) {
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             scaling = true
+            pressed = null
             quickScaled = true
             zoomAnim?.cancel()
             scroller.forceFinished(true)
@@ -136,6 +155,7 @@ class PdfView(context: Context) : View(context) {
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
+            brakes = !scroller.isFinished
             scroller.forceFinished(true)
             return true
         }
@@ -154,16 +174,53 @@ class PdfView(context: Context) : View(context) {
             return true
         }
 
-        override fun onDoubleTapEvent(e: MotionEvent): Boolean {
-            if (e.actionMasked == MotionEvent.ACTION_UP && !quickScaled) {
-                animateZoom(if (zoom < 1.6f) 2.5f else 1f, e.x, e.y)
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            tapClears = selector.active
+            if (tapClears) {
+                selector.clear()
+                return true
             }
+            val page = pageUnder(e.x, e.y)
+            pressed = if (brakes) null else linkAt(e.x, e.y)?.let { page to it }
+            if (pressed != null) invalidate()
+            // A second tap may follow: have the text ready to find the column.
+            if (page >= 0 && zoom < NEAR_FULL) doc?.withText(page) {}
+            return true
+        }
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            pressed = null
+            return true
+        }
+
+        override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+            if (e.actionMasked == MotionEvent.ACTION_UP && !quickScaled) doubleTapZoom(e.x, e.y)
             return true
         }
 
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-            listener?.onSingleTap()
+            val link = pressed?.second
+            pressed = null
+            invalidate()
+            when {
+                tapClears -> tapClears = false
+                link != null -> listener?.onLink(link)
+                else -> listener?.onSingleTap()
+            }
             return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            if (scaling || doc == null) return
+            val page = pageUnder(e.x, e.y)
+            val link = linkAt(e.x, e.y)
+            if (link != null) {
+                selector.clear()
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                listener?.onLinkHold(link)
+            } else if (page >= 0 && PdfDoc.HAS_TEXT) {
+                selector.begin(page, e.x, e.y)
+            }
         }
     })
 
@@ -171,7 +228,14 @@ class PdfView(context: Context) : View(context) {
 
     fun setDocument(doc: PdfDoc, pos: Pos?) {
         this.doc = doc
-        doc.onBaseReady = { invalidate() }
+        doc.onSizes = { applySizes() }
+        doc.onBaseReady = {
+            invalidate()
+            if (!drawn) {
+                drawn = true
+                (context as? Activity)?.reportFullyDrawn()  // "adb logcat -s ActivityTaskManager" shows the opening time
+            }
+        }
         doc.onDetailReady = { gen, t ->
             if (gen == detailGen) {
                 tiles = t
@@ -197,7 +261,7 @@ class PdfView(context: Context) : View(context) {
         if (laidW == 0 || pTop.isEmpty()) return pendingPos
         val docY = sy / zoom
         val i = pageAt(docY)
-        return Pos(i, (docY - pTop[i]) / pH[i], zoom)
+        return Pos(i, (docY - pTop[i]) / pH[i], zoom, sx / zoom / laidW)
     }
 
     fun goToPage(i: Int) {
@@ -205,6 +269,30 @@ class PdfView(context: Context) : View(context) {
         val p = i.coerceIn(0, pTop.size - 1)
         scroller.forceFinished(true)
         sy = pTop[p] * zoom - topPad
+        clamp()
+        onViewport()
+    }
+
+    /** Opens a place inside the document: [y] is in PDF points from the top of the page. */
+    fun goTo(page: Int, y: Float) {
+        val doc = doc ?: return
+        if (page !in pTop.indices) return
+        zoomAnim?.cancel()
+        scroller.forceFinished(true)
+        val into = if (y.isNaN()) 0f else y.coerceIn(0f, doc.ptsH[page]) * pW / doc.ptsW[page]
+        sy = (pTop[page] + into) * zoom - topPad
+        clamp()
+        onViewport()
+    }
+
+    /** Back to a remembered [position]. */
+    fun goTo(pos: Pos) {
+        if (pos.page !in pTop.indices) return
+        zoomAnim?.cancel()
+        scroller.forceFinished(true)
+        zoom = pos.zoom
+        sx = pos.x * laidW * zoom
+        sy = (pTop[pos.page] + pos.frac * pH[pos.page]) * zoom
         clamp()
         onViewport()
     }
@@ -229,7 +317,72 @@ class PdfView(context: Context) : View(context) {
         onViewport()
     }
 
+    // ---- pages, points and links ----
+
+    /** The page under a point of the view, -1 between pages. */
+    private fun pageUnder(x: Float, y: Float): Int {
+        if (pTop.isEmpty()) return -1
+        val docX = (x + sx) / zoom
+        val docY = (y + sy) / zoom
+        val i = pageAt(docY)
+        return if (docX in pLeft..pLeft + pW && docY in pTop[i]..pTop[i] + pH[i]) i else -1
+    }
+
+    /** View pixels in one PDF point. */
+    fun pageScale(page: Int) = pW / (doc?.ptsW?.get(page) ?: 1f) * zoom
+
+    fun viewX(page: Int, x: Float) = pLeft * zoom - sx + x * pageScale(page)
+    fun viewY(page: Int, y: Float) = pTop[page] * zoom - sy + y * pageScale(page)
+    fun pageX(page: Int, x: Float) = (x + sx - pLeft * zoom) / pageScale(page)
+    fun pageY(page: Int, y: Float) = (y + sy - pTop[page] * zoom) / pageScale(page)
+
+    fun toView(page: Int, b: Box, out: RectF) =
+        out.set(viewX(page, b.l), viewY(page, b.t), viewX(page, b.r), viewY(page, b.b))
+
+    fun pageRect(page: Int, out: RectF) = out.set(
+        pLeft * zoom - sx, pTop[page] * zoom - sy, (pLeft + pW) * zoom - sx, (pTop[page] + pH[page]) * zoom - sy,
+    )
+
+    /** The part of the view not covered by the bars. */
+    val contentTop get() = topPad
+    val contentBottom get() = height - insetBottom
+
+    fun withText(page: Int, done: (PageText?) -> Unit) {
+        doc?.withText(page) { if (doc != null) done(it) }
+    }
+
+    /** Scrolls for a selection dragged to the edge; false when there is nowhere to go. */
+    fun scrollSelection(dx: Float, dy: Float): Boolean {
+        val x = sx
+        val y = sy
+        scrollBy2(dx, dy)
+        return sx != x || sy != y
+    }
+
+    private fun linkAt(x: Float, y: Float): PdfLink? {
+        val page = pageUnder(x, y)
+        if (page < 0) return null
+        val px = pageX(page, x)
+        val py = pageY(page, y)
+        val slop = 5f * d / pageScale(page)
+        return doc?.linksOf(page)?.flatMap { l -> l.boxes.map { it to l } }
+            ?.filter { it.first.near(px, py, slop) }
+            ?.minByOrNull { it.first.dx(px) + it.first.dy(py) }?.second
+    }
+
     // ---- layout ----
+
+    /** Real page sizes arrived. Waits for a quiet moment so the page does not move under the finger. */
+    private fun applySizes() {
+        if (fingerDown || !scroller.isFinished || zoomAnim?.isRunning == true) {
+            removeCallbacks(sizesRunnable)
+            postDelayed(sizesRunnable, 120)
+        } else {
+            relayout()
+        }
+    }
+
+    private val sizesRunnable = Runnable { applySizes() }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         relayout()
@@ -261,6 +414,7 @@ class PdfView(context: Context) : View(context) {
         if (anchor != null && n > 0) {
             val p = anchor.page.coerceIn(0, n - 1)
             zoom = anchor.zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+            sx = anchor.x * w * zoom
             sy = (pTop[p] + anchor.frac * pH[p]) * zoom
         }
         clamp()
@@ -316,10 +470,12 @@ class PdfView(context: Context) : View(context) {
         }
         if (page != currentPage) {
             currentPage = page
-            listener?.onPageChanged(page, n)
+            // Text set in the middle of a layout pass is not measured (an empty page counter on a quick open).
+            if (isInLayout) post { listener?.onPageChanged(currentPage, n) } else listener?.onPageChanged(page, n)
             contentDescription = "Сторінка ${page + 1} з $n"
         }
         if (maxY() > height * 2.5f) showThumb()
+        selector.onMoved()
         scheduleDetail()
     }
 
@@ -382,13 +538,52 @@ class PdfView(context: Context) : View(context) {
         onViewport()
     }
 
-    private fun animateZoom(target: Float, fx: Float, fy: Float) {
+    /**
+     * Double tap: the text column under the finger fills the width, the tapped line stays where it is. Where there
+     * is no text (a picture, a scan) or it is already as wide as the screen, a plain zoom. From any zoom - back.
+     */
+    private fun doubleTapZoom(x: Float, y: Float) {
+        if (zoom > NEAR_FULL) return animateZoom(1f, x, y)
+        val page = pageUnder(x, y)
+        if (page < 0 || !PdfDoc.HAS_TEXT) return animateZoom(PLAIN_ZOOM, x, y)
+        val px = pageX(page, x)
+        val py = pageY(page, y)
+        var done = false
+        fun go(t: PageText?) {
+            if (done) return
+            done = true
+            val col = if (t != null && t.distance(px, py) <= 40f) t.column(px, py) else null
+            val s = pW / (doc?.ptsW?.get(page) ?: return)
+            val fit = if (col == null) 0f else min((width - 2 * 16f * d) / (col.w * s), MAX_FIT)
+            if (col == null || fit < MIN_FIT) return animateZoom(PLAIN_ZOOM, x, y)
+            animateTo(fit, (pLeft + col.cx * s) * fit - width / 2f, (y + sy) / zoom * fit - y)
+        }
+        withText(page) { go(it) }
+        postDelayed({ go(null) }, 200)  // a very heavy page: do not keep the finger waiting
+    }
+
+    private fun animateZoom(target: Float, fx: Float, fy: Float) =
+        animateTo(target, (fx + sx) / zoom * target - fx, (fy + sy) / zoom * target - fy)
+
+    private fun animateTo(target: Float, toX: Float, toY: Float) {
         zoomAnim?.cancel()
         scroller.forceFinished(true)
-        zoomAnim = ValueAnimator.ofFloat(zoom, target).apply {
+        val z = zoom
+        val x = sx
+        val y = sy
+        val endX = toX.coerceIn(0f, max(0f, laidW * target - width))
+        val endY = toY.coerceIn(0f, max(0f, totalH * target - height))
+        zoomAnim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 220
             interpolator = DecelerateInterpolator()
-            addUpdateListener { zoomTo(it.animatedValue as Float, fx, fy) }
+            addUpdateListener {
+                val f = it.animatedValue as Float
+                zoom = z + (target - z) * f
+                sx = x + (endX - x) * f
+                sy = y + (endY - y) * f
+                clamp()
+                onViewport()
+            }
             start()
         }
         postDelayed({ scheduleDetail() }, 240)
@@ -441,7 +636,9 @@ class PdfView(context: Context) : View(context) {
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (doc == null) return true
         when (e.actionMasked) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> fingerDown = false
             MotionEvent.ACTION_DOWN -> {
+                fingerDown = true
                 quickScaled = false
                 if (hitThumb(e.x, e.y)) {
                     draggingThumb = true
@@ -472,6 +669,7 @@ class PdfView(context: Context) : View(context) {
             }
             return true
         }
+        if (selector.onTouch(e)) return true
         scaleDetector.onTouchEvent(e)
         gestureDetector.onTouchEvent(e)
         return true
@@ -508,6 +706,14 @@ class PdfView(context: Context) : View(context) {
                 }
             }
         }
+        pressed?.let { (page, link) ->
+            for (b in link.boxes) {
+                toView(page, b, tmp)
+                tmp.inset(-3f * d, -2f * d)
+                canvas.drawRoundRect(tmp, 4f * d, 4f * d, linkPaint)
+            }
+        }
+        selector.draw(canvas)
         drawThumb(canvas)
     }
 
@@ -535,6 +741,10 @@ class PdfView(context: Context) : View(context) {
     companion object {
         const val MIN_ZOOM = 1f
         const val MAX_ZOOM = 8f
+        private const val PLAIN_ZOOM = 2.5f
+        private const val NEAR_FULL = 1.05f  // closer than this counts as "the whole page"
+        private const val MIN_FIT = 1.12f    // less is not worth a zoom
+        private const val MAX_FIT = 3f       // a page number should not fill the screen
         private const val NIGHT_PAGE = 0xFF1E1E21.toInt()
         private const val NIGHT_CANVAS = 0xFF0C0C0E.toInt()
 

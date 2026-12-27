@@ -17,6 +17,7 @@ class ShareProvider : ContentProvider() {
 
     private fun fileFor(uri: Uri): File? {
         val seg = uri.pathSegments
+        if (DefaultApp.isSample(uri)) return DefaultApp.sample(context ?: return null)
         if (seg.size < 2 || !seg[0].matches(KEY_RE)) return null
         return Recents.docFile(context ?: return null, seg[0]).takeIf { it.exists() }
     }
@@ -41,7 +42,7 @@ class ShareProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) = 0
 
     companion object {
-        private const val AUTH = "com.slava.pdfwatcher.share"
+        const val AUTH = "com.slava.pdfwatcher.share"
         private val KEY_RE = Regex("[0-9a-f]{8,40}")
 
         fun uriFor(key: String, name: String): Uri =
