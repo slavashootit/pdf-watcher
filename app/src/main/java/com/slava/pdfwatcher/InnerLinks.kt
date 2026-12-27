@@ -17,6 +17,7 @@ import kotlin.math.min
  * few objects that matter (page tree, link areas, named places) are read here straight from the file.
  *
  * Read-only and forgiving: encryption, a damaged table or anything unusual means "no links", never an error.
+ * The file comes from strangers, so everything it can make us hold or repeat has a limit (see the companion).
  * One thread at a time.
  */
 class InnerLinks private constructor(private val file: Bytes) : Closeable {
@@ -44,15 +45,20 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
     private val found = HashMap<Int, List<PdfLink>>()
     private val places by lazy { readPlaces() }
 
+    /** Branches written in place have no number to recognise a loop by, and can double at every level. */
+    private var steps = 0
+    private fun step(n: Int = 1) {
+        steps += n
+        if (steps > MAX_STEPS) throw IOException("too many branches")
+    }
+
     val pageCount get() = pages.size
 
     /** Links of a page, areas and targets in points from the top left corner, as the renderer shows the page. */
     fun of(page: Int): List<PdfLink> = found.getOrPut(page) {
         try {
             readLinks(page)
-        } catch (e: Exception) {
-            emptyList()
-        } catch (e: StackOverflowError) {
+        } catch (e: Throwable) {  // memory and stack too: this runs on a bare thread, where any of them ends the app
             emptyList()
         }
     }
@@ -118,7 +124,9 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
 
     private fun readPages() {
         val seen = HashSet<Int>()
+        steps = 0
         fun walk(v: Any?, box: List<Float>, crop: List<Float>, rotate: Int, depth: Int) {
+            step()
             if (depth > 40 || v is Ref && !seen.add(v.n)) return
             val d = dict(v) ?: return
             val b = numbers(d["MediaBox"]).takeIf { it.size >= 4 } ?: box
@@ -152,14 +160,21 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
         val cat = dict(root) ?: return out
         dict(cat["Dests"])?.forEach { (k, v) -> out[k as String] = v }
         val seen = HashSet<Int>()
+        steps = 0
         fun walk(v: Any?, depth: Int) {
+            step()
             if (depth > 40 || v is Ref && !seen.add(v.n)) return
             val d = dict(v) ?: return
             val names = list(d["Names"])
+            step(names.size / 2)
             for (i in 0 until names.size - 1 step 2) (get(names[i]) as? Str)?.let { out[it.s] = names[i + 1] }
             for (k in list(d["Kids"])) walk(k, depth + 1)
         }
-        walk(dict(cat["Names"])?.get("Dests"), 0)
+        try {
+            walk(dict(cat["Names"])?.get("Dests"), 0)
+        } catch (e: IOException) {
+            // What has been found so far still works.
+        }
         return out
     }
 
@@ -221,10 +236,11 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
             else -> return null
         }
         val length = (get(s.dict["Length"]) as? Number)?.toInt() ?: (file.size - s.at)
+        if (min(length, file.size - s.at) > MAX_PACKED) return null
         val raw = file.copy(s.at, min(length, file.size - s.at))
         if (filters.isEmpty()) return raw
         if (filters.size != 1 || filters[0] !in setOf("FlateDecode", "Fl")) return null
-        val out = ByteArrayOutputStream(raw.size * 4)
+        val out = ByteArrayOutputStream(min(raw.size * 4, 1 shl 20))
         val inf = Inflater()
         try {
             inf.setInput(raw)
@@ -310,7 +326,9 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
             }
             val start = (first as? Number ?: return null).toInt()
             val count = (r.value(0) as? Number ?: return null).toInt()
+            if (count > MAX_OBJECTS) return null
             for (n in start until start + count) {
+                if (offsets.size + deleted.size > MAX_OBJECTS) return null
                 val at = (r.number() ?: return null).toInt()
                 r.number() ?: return null
                 when ((r.value(0) as? Word ?: return null).s) {
@@ -338,6 +356,7 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
         }
         for (k in 0 until index.size - 1 step 2) for (n in index[k] until index[k] + index[k + 1]) {
             if (row == 0 || p + row > d.size) return s.dict
+            if (offsets.size > MAX_OBJECTS) return null
             val kind = if (w[0] == 0) 1L else field(w[0])
             val a = field(w[1])
             val b = field(w[2])
@@ -354,6 +373,7 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
     // ---- syntax ----
 
     private class Reader(val b: Bytes, var p: Int) {
+        private var read = 0
 
         fun space() {
             while (p < b.size) {
@@ -389,6 +409,7 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
 
         fun value(depth: Int): Any? {
             if (depth > 60) throw IOException("too deep")
+            if (++read > MAX_VALUES) throw IOException("too many values")
             space()
             if (p >= b.size) return null
             val c = b[p].toChar()
@@ -465,6 +486,7 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
             val s = StringBuilder()
             var open = 1
             while (p < b.size) {
+                if (s.length > MAX_STRING) throw IOException("endless string")
                 val c = b[p++].toChar()
                 when (c) {
                     '(' -> { open++; s.append(c) }
@@ -497,6 +519,7 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
             val s = StringBuilder()
             var high = -1
             while (p < b.size) {
+                if (s.length > MAX_STRING) throw IOException("endless string")
                 val c = b[p++]
                 if (c == '>'.code) break
                 val v = digit(c)
@@ -558,7 +581,12 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
 
     companion object {
         private const val BLOCK = 1 shl 15
+        private const val MAX_PACKED = 16 * 1024 * 1024  // tables and object containers are far smaller even in huge books
         private const val MAX_UNPACKED = 32 * 1024 * 1024
+        private const val MAX_OBJECTS = 1_000_000
+        private const val MAX_VALUES = 500_000  // in one object
+        private const val MAX_STRING = 1_000_000
+        private const val MAX_STEPS = 200_000
         private const val GONE = Int.MIN_VALUE  // a deleted object: hides its older versions
 
         /** Null when the file is not something this reader understands completely ([pages] is what the renderer says). */
@@ -569,9 +597,7 @@ class InnerLinks private constructor(private val file: Bytes) : Closeable {
                 if (!r.readTables()) return null
                 r.readPages()
                 r.takeIf { it.pageCount == pages }
-            } catch (e: Exception) {
-                null
-            } catch (e: StackOverflowError) {
+            } catch (e: Throwable) {  // see [of]
                 null
             }
         }

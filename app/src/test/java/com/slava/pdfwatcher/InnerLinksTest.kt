@@ -218,4 +218,36 @@ class InnerLinksTest {
         o[9] = "8 0 R"
         assertEquals(0, open(classic(o))!!.of(0).size)
     }
+
+    @Test(timeout = 20_000) fun `branches that double at every level end`() {
+        val twice = "[<< /Kids 5 0 R >> << /Kids 5 0 R >>]"
+        assertNull(open(classic(mapOf(1 to "<< /Pages << /Kids 5 0 R >> >>", 5 to twice))))
+        val o = objects(link("/Dest (x)") + link("/Dest [20 0 R /Fit]"), "/Names << /Dests << /Kids 5 0 R >> >>").toMutableMap()
+        o[5] = twice
+        assertEquals(1, open(classic(o))!!.of(0).single().page)
+    }
+
+    /** Each of these used to take all the memory there is, and with it the whole app. */
+    @Test(timeout = 20_000) fun `a file cannot take all the memory`() {
+        val head = "%PDF-1.5\n6 0 obj\n<< /Type /XRef /Size 2000000000 /W [0 1 0] /Root 1 0 R /Filter /FlateDecode"
+        fun huge(start: ByteArray, size: Long) {
+            val f = File.createTempFile("links", ".pdf")
+            try {
+                RandomAccessFile(f, "rw").use {
+                    it.write(start)
+                    if (size > start.size) it.setLength(size)  // a hole: takes no room on the disk
+                    it.seek(it.length())
+                    it.write(latin("\nstartxref\n9\n%%EOF"))
+                }
+                RandomAccessFile(f, "r").use { assertNull(InnerLinks.open(it.channel, 3)) }
+            } finally {
+                f.delete()
+            }
+        }
+        huge(latin("$head >>\nstream\n"), 600L * 1024 * 1024)
+        huge(latin("%PDF-1.5\n6 0 obj\n<< /A ("), 600L * 1024 * 1024)
+        huge(latin("%PDF-1.5\n6 0 obj\n<< /A [" + "1 ".repeat(3_000_000)), 0)
+        val rows = deflate(ByteArray(20 * 1024 * 1024) { 1 })
+        huge(latin("$head /Length ${rows.size} >>\nstream\n") + rows, 0)
+    }
 }
